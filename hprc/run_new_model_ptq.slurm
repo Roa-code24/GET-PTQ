@@ -45,5 +45,8 @@ for VARIANT in none concat_aware; do
     --split_file "$SPLIT" --out "$OUT" --work_dir "$WORK" --n_calib 64 --calib_method max \
     --seed "$CSEED" --noise_seed 0 --int8_variant "$VARIANT"
   python scripts/check_run.py "$OUT" || status=1
+  # small training records (selected step, validation Dice) travel with the results
+  mkdir -p "$OUT/training"
+  cp "$CKPT_DIR"/done.json "$CKPT_DIR"/train_log.jsonl "$CKPT_DIR"/selection.json "$OUT/training/" 2>/dev/null || true
 done
 exit $status
