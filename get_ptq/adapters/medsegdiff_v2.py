@@ -27,6 +27,7 @@ PyTorch reference and every TensorRT configuration, so quantization is the only 
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 from collections import OrderedDict
@@ -185,6 +186,11 @@ class MedSegDiffV2Adapter(StageAdapter):
         return x0.clamp(0, 1)
 
     def describe(self):
+        # written by scripts/train_medsegdiff.py next to best_ema.pt
+        done = os.path.join(os.path.dirname(os.path.abspath(self.ckpt)), "done.json")
+        sel = json.load(open(done)) if os.path.isfile(done) else {}
         return {"sampler": "DDIM eta=0", "steps": self.steps, "ensemble": 1,
+                "ckpt_step": sel.get("best_step"), "ckpt_val_dice": sel.get("best_val_dice"),
+                "ckpt_selection": sel.get("selection"),
                 "hparams": self._args, "ckpt": file_info(self.ckpt),
                 "noise": "fixed per image (seeded)", "anchor": "computed once per image"}

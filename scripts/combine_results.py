@@ -19,6 +19,7 @@ import glob
 import os
 import re
 
+import numpy as np
 import pandas as pd
 
 MODEL_NAMES = {"get": "GET", "gms": "GMS", "gss": "GSS", "medsegdiff_v2": "MedSegDiff-V2", "sdseg": "SDSeg"}
@@ -53,6 +54,7 @@ def discover(roots):
             runs.append({"model": model, "dataset": env.get("dataset"), "variant": env.get("int8_variant", "none"),
                          "eval_policy": env.get("eval_policy", ""), "gpu": env.get("gpu", ""),
                          "tensorrt": env.get("tensorrt", ""), "run_id": env.get("run_id", ""),
+                         "seed": int(float(env.get("seed", 0) or 0)),
                          "folder": folder, "summary": s})
     return runs
 
@@ -74,6 +76,106 @@ def choose(runs, variant_pref):
         note = f" (also available: {', '.join(others)})" if others else ""
         print(f"{m:14s} {d:18s} variant={r['variant']:12s} {r['folder']}{note}")
     return chosen
+
+
+def seed_table(runs):
+    """Calibration-seed spread for every model / dataset / variant run with more than one seed
+    (newest run per seed). SD is the sample SD over calibration selections, as in EXPERIMENTS.md."""
+    best = {}
+    for r in runs:
+        k = (r["model"], r["dataset"], r["variant"], r["seed"])
+        if k not in best or r["run_id"] > best[k]["run_id"]:
+            best[k] = r
+    rows = []
+    groups = {}
+    for (m, d, v, sd), r in best.items():
+        groups.setdefault((m, d, v), []).append((sd, r))
+    for (m, d, v), lst in sorted(groups.items()):
+        if len(lst) < 2:
+            continue
+        for slug in ("fp16", "int8_all", "mix_int8_fp16"):
+            vals = {sd: float(r["summary"].set_index("config").loc[slug, "dice_mean"]) * 100
+                    for sd, r in lst if slug in set(r["summary"].config)}
+            if not vals:
+                continue
+            x = pd.Series(vals)
+            rows.append({"model": m, "dataset": d, "variant": v, "config": slug,
+                         **{f"dice_seed{k}": round(val, 2) for k, val in sorted(vals.items())},
+                         "mean": round(x.mean(), 2), "sd": round(x.std(ddof=1), 2) if len(x) > 1 else None})
+    return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------- rows in the paper's table layout
+PAPER_DATASETS = ("bus", "busi", "glas", "kvasir-instrument")
+PAPER_NAMES = {"get": "GET (Baseline)", "gms": "GMS", "gss": "GSS", "medsegdiff_v2": "MedSegDiff-V2", "sdseg": "SDSeg"}
+T1_ROWS = [("FP32", "fp32", "none"), ("FP16", "fp16", "none"), ("INT8", "int8_all", "none"),
+           ("INT8+FP16", "mix_int8_fp16", "none"), ("INT8$^\\dagger$", "int8_all", "concat_aware")]
+T2_ROWS = {  # (label, slug, variant), stages in each model's order
+    3: [("INT8 {0} only", "int8_enc", "none"), ("INT8 {1} only", "int8_etn", "none"),
+        ("INT8 {1} only$^\\dagger$", "int8_etn", "concat_aware"), ("INT8 {2} only", "int8_dec", "none"),
+        ("INT8 / FP16 / INT8", "mix_vae8_etn16", "none"), ("INT8 / FP16 / FP16", "mix_enc8_fp16", "none")],
+    2: [("INT8 {0} only", "int8_{s0}", "none"), ("INT8 {1} only", "int8_{s1}", "none"),
+        ("INT8 {1} only$^\\dagger$", "int8_{s1}", "concat_aware"), ("INT8 / FP16", "mix_{s0}8_{s1}16", "none"),
+        ("FP16 / INT8", "mix_{s0}16_{s1}8", "none")]}
+STAGE_WORDS = {"medsegdiff_v2": ("anchor network", "denoiser"), "sdseg": ("condition encoder", "UNet", "decoder"),
+               "get": ("encoder", "ETN", "decoder"), "gms": ("encoder", "mapper", "decoder"),
+               "gss": ("backbone", "head", "decoder")}
+
+
+def newest_by(runs, seed):
+    """{(model, dataset, variant): run} for one calibration seed, newest run of each."""
+    out = {}
+    for r in runs:
+        if r["seed"] != seed:
+            continue
+        k = (r["model"], r["dataset"], r["variant"])
+        if k not in out or r["run_id"] > out[k]["run_id"]:
+            out[k] = r
+    return out
+
+
+def paper_row(label, slug, variant, model, by):
+    """One LaTeX row: label & Size & Lat. & (Dice IoU HD95) x 4 datasets. Size and latency are the
+    mean over the datasets that have the configuration (as in the paper); '--' where missing."""
+    cells, sizes, lats, n = [], [], [], 0
+    for d in PAPER_DATASETS:
+        r = by.get((model, d, variant))
+        s = r["summary"].set_index("config") if r else None
+        if s is None or slug not in s.index:
+            cells += ["--"] * 3
+            continue
+        x = s.loc[slug]
+        n += 1
+        cells += [f"{100 * x.dice_mean:.2f}", f"{100 * x.iou_mean:.2f}", f"{x.hd95_mean:.2f}"]
+        if "engine_mb_total" in x and pd.notna(x.engine_mb_total):
+            sizes.append(float(x.engine_mb_total))
+        lats.append(float(x.latency_total_ms))
+    if not n:
+        return None
+    size = f"{np.mean(sizes):.1f}" if sizes else "--"
+    lat = f"{np.mean(lats):.2f}"
+    note = "" if n == len(PAPER_DATASETS) else f"  % only {n}/4 datasets"
+    return " & ".join([label, size, lat, *cells]) + r" \\" + note
+
+
+def paper_rows(all_runs, models, seed=0):
+    by = newest_by(all_runs, seed)
+    t1, t2 = [], []
+    for m in models:
+        words = STAGE_WORDS.get(m)
+        t1.append(f"% {PAPER_NAMES.get(m, m)}")
+        t2.append(f"% {PAPER_NAMES.get(m, m)}")
+        for label, slug, variant in T1_ROWS:
+            r = paper_row(label, slug, variant, m, by)
+            if r:
+                t1.append(r)
+        if words and len(words) in T2_ROWS:
+            s0, s1 = (("highway", "denoiser") if m == "medsegdiff_v2" else (None, None))
+            for label, slug, variant in T2_ROWS[len(words)]:
+                r = paper_row(label.format(*words), slug.format(s0=s0, s1=s1), variant, m, by)
+                if r:
+                    t2.append(r)
+    return "\n".join(t1) + "\n", "\n".join(t2) + "\n"
 
 
 def row(s, slug):
@@ -161,11 +263,24 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--roots", nargs="+", required=True)
     ap.add_argument("--variant", nargs="*", default=[], help="MODEL=VARIANT, e.g. gms=concat_aware")
+    ap.add_argument("--seed", type=int, default=0, help="calibration seed for the main tables")
     ap.add_argument("--out", default="tables")
     a = ap.parse_args()
     pref = dict(v.split("=", 1) for v in a.variant)
-    runs = [r for r in discover(a.roots) if not re.search(r"\(\d+\)", r["folder"])]
+    all_runs = [r for r in discover(a.roots) if not re.search(r"\(\d+\)", r["folder"])]
+    runs = [r for r in all_runs if r["seed"] == a.seed]
     chosen = choose(runs, pref)
+    os.makedirs(a.out, exist_ok=True)
+    models = sorted({r["model"] for r in all_runs}, key=lambda m: list(PAPER_NAMES).index(m)
+                    if m in PAPER_NAMES else 99)
+    p1, p2 = paper_rows(all_runs, models, a.seed)
+    for name, txt in (("paper_table1_rows.tex", p1), ("paper_table2_rows.tex", p2)):
+        with open(os.path.join(a.out, name), "w") as f:
+            f.write("% columns: precision & Size(MB) & Lat.(ms) & BUS Dice IoU HD95 & BUSI ... & GlaS ... & Kvasir ...\n" + txt)
+    t3 = seed_table(all_runs)
+    if len(t3):
+        t3.to_csv(os.path.join(a.out, "table3_calibration_seeds.csv"), index=False)
+        print(t3.to_string(index=False))
     os.makedirs(a.out, exist_ok=True)
     t1, t2 = table1(chosen), table2(chosen)
     t1.to_csv(os.path.join(a.out, "table1_main.csv"), index=False)

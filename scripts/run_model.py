@@ -39,7 +39,8 @@ def main():
     ap.add_argument("--configs", nargs="*", help="subset of configuration slugs (default: all)")
     ap.add_argument("--n_calib", type=int, default=64)
     ap.add_argument("--calib_method", default="max", choices=["max", "entropy"])
-    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--seed", type=int, default=0, help="calibration-image selection")
+    ap.add_argument("--noise_seed", type=int, default=0, help="diffusion noise of the test images (keep fixed)")
     ap.add_argument("--int8_variant", default="none", choices=["none", "concat_aware"],
                     help="none: standard ModelOpt INT8. concat_aware: leave nodes that read a Concat output "
                          "unquantized (the team's GMS rule). Write each variant to its own --out folder.")
@@ -53,7 +54,8 @@ def main():
     configs = {k: all_cfg[k] for k in a.configs} if a.configs else all_cfg
     run_experiments(adapter, a.data_dir, a.split_file, a.out, a.dataset, work_dir=a.work_dir, configs=configs,
                     n_calib=a.n_calib, calib_method=a.calib_method, seed=a.seed, max_test=a.max_test,
-                    argv=sys.argv, int8_variant=a.int8_variant)
+                    argv=sys.argv, int8_variant=a.int8_variant,
+                    noise_seed=a.noise_seed)
     if not a.no_figures:
         from get_ptq.figures import make_all_figures
         focus = [c for c in ("int8_all", "mix_int8_fp16", "fp16") if c in configs]

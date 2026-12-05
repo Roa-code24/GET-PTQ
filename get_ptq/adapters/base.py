@@ -76,10 +76,35 @@ class StageAdapter:
         return {}
 
 
+def sha256_file(path: str) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 22), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def file_info(path: str | None) -> dict | None:
     if not path:
         return None
-    return {"path": os.path.abspath(path), "bytes": os.path.getsize(path) if os.path.isfile(path) else None}
+    ok = os.path.isfile(path)
+    return {"path": os.path.abspath(path), "bytes": os.path.getsize(path) if ok else None,
+            "sha256": sha256_file(path) if ok else None}
+
+
+def git_info(path: str | None) -> dict | None:
+    """Commit of the checkout containing `path`, and whether it has uncommitted changes."""
+    import subprocess
+    if not path:
+        return None
+    d = path if os.path.isdir(path) else os.path.dirname(os.path.abspath(path))
+    run = lambda *a: subprocess.run(["git", "-C", d, *a], capture_output=True, text=True)  # noqa: E731
+    head = run("rev-parse", "HEAD")
+    if head.returncode != 0:
+        return {"path": os.path.abspath(d), "commit": None}
+    dirty = run("status", "--porcelain", "--untracked-files=no").stdout.strip()
+    return {"path": os.path.abspath(d), "commit": head.stdout.strip(), "dirty": bool(dirty)}
 
 
 def torch_load(path: str):

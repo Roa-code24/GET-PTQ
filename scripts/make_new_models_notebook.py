@@ -49,7 +49,9 @@ EVAL_EVERY  = {"sdseg": 2000, "medsegdiff_v2": 5000}[MODEL]     # validation (ch
 DDIM_STEPS  = 25               # MedSegDiff-V2 sampling steps (same for every precision)
 CONFIGS   = None               # None = all configurations for the model
 INT8_VARIANTS = ["none", "concat_aware"]   # same two variants as the GMS runs
-N_CALIB, CALIB_METHOD, SEED = 64, "max", 0
+N_CALIB, CALIB_METHOD, SEED = 64, "max", 0   # SEED: training split / selection seed
+CALIB_SEEDS = [0]              # calibration-image seeds; the team's ablation used [0, 1, 2] on BUS
+                               # (test noise stays fixed, so only the calibration images change)
 MAX_TEST  = None               # None = WHOLE test set (what we report). Use e.g. 3 only for a dry run.
 
 # This branch of GET-PTQ isn't on GitHub yet: upload the GET-PTQ folder to Drive and point here,
@@ -73,17 +75,20 @@ import os, sys, glob, shutil, subprocess
 from google.colab import drive
 drive.mount("/content/drive")
 os.chdir("/content")
-if not os.path.isdir("/content/GET"):
-    !git clone -q --depth 1 https://github.com/maklachur/GET.git /content/GET          # split files + prepare_dataset layout
 if not os.path.isdir("/content/GET-PTQ"):
     if GET_PTQ_SRC.startswith("http"):
         !git clone -q --depth 1 -b {GET_PTQ_BRANCH} {GET_PTQ_SRC} /content/GET-PTQ
     else:
         shutil.copytree(GET_PTQ_SRC, "/content/GET-PTQ", ignore=shutil.ignore_patterns("results", "work", ".git"))
-if not os.path.isdir("/content/MedSegDiff"):
-    !git clone -q --depth 1 https://github.com/SuperMedIntel/MedSegDiff.git /content/MedSegDiff
-if not os.path.isdir("/content/Stable-Diffusion-Seg"):
-    !git clone -q --depth 1 https://github.com/lin-tianyu/Stable-Diffusion-Seg.git /content/Stable-Diffusion-Seg
+# upstream code pinned to the commits the tests were run against (2026-12-05)
+PINS = {"/content/MedSegDiff": ("https://github.com/SuperMedIntel/MedSegDiff.git", "28b343fddd6bb6dc1bccdaed94ca7ebefe9142f3"),
+        "/content/Stable-Diffusion-Seg": ("https://github.com/lin-tianyu/Stable-Diffusion-Seg.git", "0b0aa388a5e2def75abfbef90d7bcfc5c16f2704"),
+        "/content/GET": ("https://github.com/maklachur/GET.git", "1fb297acd0b59cc26b2dbb3742de59784771401b")}
+for d, (url, sha) in PINS.items():
+    if not os.path.isdir(d):
+        !git clone -q {url} {d} && git -C {d} checkout -q {sha}
+    got = subprocess.run(["git", "-C", d, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    assert got == sha, f"{d} is at {got}, expected {sha}"
 sys.path.insert(0, "/content/GET-PTQ")
 os.makedirs(CKPT_DIR, exist_ok=True)
 for d in ("/content/GET-PTQ", "/content/MedSegDiff", "/content/Stable-Diffusion-Seg"):
@@ -169,16 +174,19 @@ latency, engine sizes, figures. Engines are cached in `/content/work`.
 code("""
 WORK = f"/content/work/{MODEL}/{DATASET}"   # FP32 / FP16 engines are built once and shared by both variants
 OUTS = {}
-for variant in INT8_VARIANTS:
-    OUT = OUTS[variant] = f"/content/results/{MODEL}/{DATASET}_{variant}_seed{SEED}"
+for cseed in CALIB_SEEDS:
+  for variant in INT8_VARIANTS:
+    OUT = OUTS[(variant, cseed)] = f"/content/results/{MODEL}/{DATASET}_{variant}_seed{cseed}"
+    wk = WORK if cseed == 0 else f"{WORK}_calib{cseed}"   # INT8 engines depend on the calibration images
     cmd = (f"python /content/GET-PTQ/scripts/run_model.py --model {MODEL} --ckpt {CKPT} --dataset {DATASET} "
-           f"--data_dir {DATA_DIR} --split_file {SPLIT} --out {OUT} --work_dir {WORK} "
-           f"--n_calib {N_CALIB} --calib_method {CALIB_METHOD} --seed {SEED} --int8_variant {variant}")
+           f"--data_dir {DATA_DIR} --split_file {SPLIT} --out {OUT} --work_dir {wk} "
+           f"--n_calib {N_CALIB} --calib_method {CALIB_METHOD} --seed {cseed} --noise_seed 0 --int8_variant {variant}")
     cmd += f" --code_root {SDS} --config {SDSEG_CONFIG}" if MODEL == "sdseg" else f" --code_root /content/MedSegDiff --steps {DDIM_STEPS}"
     if CONFIGS: cmd += " --configs " + " ".join(CONFIGS)
     if MAX_TEST: cmd += f" --max_test {MAX_TEST}"
     print(cmd)
     !{cmd}
+    !python /content/GET-PTQ/scripts/check_run.py {OUT}
     shutil.copytree(OUT, f"{DRIVE_BASE}/results/{MODEL}/{os.path.basename(OUT)}", dirs_exist_ok=True)  # save as we go
 """)
 
@@ -186,8 +194,8 @@ md("## 6. Results")
 code("""
 import pandas as pd
 from IPython.display import display, Markdown, Image as IPImage
-for variant, OUT in OUTS.items():
-    display(Markdown(f"### INT8 variant: `{variant}`"))
+for (variant, cseed), OUT in OUTS.items():
+    display(Markdown(f"### INT8 variant `{variant}`, calibration seed {cseed}"))
     display(Markdown(open(f"{OUT}/summary.md").read()))
     display(pd.read_csv(f"{OUT}/engines.csv"))
     for p in sorted(glob.glob(f"{OUT}/figures/*.png")):
@@ -197,8 +205,9 @@ for variant, OUT in OUTS.items():
 md("""
 ## 7. Results on Drive
 
-Each variant was copied to Drive as soon as it finished. Once all runs are done, one table for all
-five models: `python scripts/combine_results.py --results <folders> --variant gms=concat_aware --out tables/`
+Each run was copied to Drive as soon as it finished, with `checks.json` from `scripts/check_run.py`
+(FAIL = don't report those numbers yet). Once all runs are done, one table for all
+five models: `python scripts/combine_results.py --roots <folders> --variant gms=concat_aware --out tables/`
 """)
 code("""
 print("\\n".join(sorted(glob.glob(f"{DRIVE_BASE}/results/{MODEL}/{DATASET}_*"))))

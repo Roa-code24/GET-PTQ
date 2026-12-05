@@ -269,8 +269,20 @@ def _run_pipeline(ad, tmp, tag, monkeypatch):
 def test_sdseg_pipeline_end_to_end(sds_ckpt, tmp, monkeypatch):
     from get_ptq.adapters.sdseg import SDSegAdapter
     ad = SDSegAdapter(SDS, sdseg_config(), sds_ckpt[0])
-    _, calib = _run_pipeline(ad, tmp, "sdseg", monkeypatch)
+    res, calib = _run_pipeline(ad, tmp, "sdseg", monkeypatch)
     assert calib["unet"] == {"cond": (3, 4, 32, 32), "noise": (3, 4, 32, 32)}
+    # reproducibility record + the per-run sanity checks
+    import json
+    man = json.load(open(os.path.join(tmp, "out_sdseg", "run_manifest.json")))
+    assert len(man["model"]["ckpt"]["sha256"]) == 64 and "get_ptq" in man["code"]
+    assert res["env"]["noise_seed"] == 0 and len(res["env"]["split_sha256"]) == 64
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import check_run
+    _, checks = check_run.check(os.path.join(tmp, "out_sdseg"))
+    st = {c["check"]: c["status"] for c in checks}
+    assert st["coverage"] == st["export"] == st["finite"] == "PASS", checks
+    assert st["protocol"] == "WARN"   # CPU, not a T4
+    assert st["engines"] == "FAIL"    # the ONNX Runtime stand-ins have no INT8 layers
 
 
 @needs_msd

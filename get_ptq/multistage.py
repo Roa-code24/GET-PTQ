@@ -374,9 +374,12 @@ def run_experiments(adapter, data_dir: str, split_file: str, out_dir: str, datas
                     work_dir: str | None = None, configs: dict | None = None, n_calib: int = 64,
                     calib_method: str = "max", seed: int = 0, max_test: int | None = None,
                     verbose: bool = True, device: str = "cuda", argv: list[str] | None = None,
-                    int8_variant: str = "none") -> dict:
+                    int8_variant: str = "none", noise_seed: int = 0) -> dict:
     """eval_policy v1 (non-finite probabilities replaced, as for GET / GMS; the count is recorded),
-    timing_protocol v1 (median over repeated runs of the first test image, default stream)."""
+    timing_protocol v1 (median over repeated runs of the first test image, default stream).
+
+    seed picks the calibration images (as in the team's calibration-seed ablation); noise_seed fixes
+    the diffusion noise of every test image, so a calibration-seed sweep changes nothing else."""
     assert int8_variant in INT8_VARIANTS, int8_variant
     from .trt_engine import TRT_MAJOR  # noqa: F401  (fails early if TensorRT is missing)
 
@@ -401,7 +404,7 @@ def run_experiments(adapter, data_dir: str, split_file: str, out_dir: str, datas
     log(f"{adapter.model} / {dataset}: {len(test_names)} test images, {len(calib_names)} calibration images (train split)")
 
     test_inputs = [adapter.preprocess(data_dir, n) for n in tqdm(test_names, desc="Loading test set", disable=not verbose)]
-    test_extras = [adapter.extras(i, seed) for i in range(len(test_names))]
+    test_extras = [adapter.extras(i, noise_seed) for i in range(len(test_names))]
     test_gts = [load_pair(data_dir, n)[1] for n in test_names]
     calib_images = [adapter.preprocess(data_dir, n) for n in calib_names]
     calib_extras = [adapter.extras(100000 + i, seed) for i in range(len(calib_names))]  # never reuse test noise
@@ -530,7 +533,7 @@ def run_experiments(adapter, data_dir: str, split_file: str, out_dir: str, datas
                       gpu=torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
                       torch=torch.__version__, python=platform.python_version(), dataset=dataset,
                       n_test=len(test_names), n_test_full=len(test_full), n_calib=len(calib_names),
-                      calib_method=calib_method, seed=seed, run_id=run_id, eval_size=IMG_SIZE,
+                      calib_method=calib_method, seed=seed, noise_seed=noise_seed, run_id=run_id, eval_size=IMG_SIZE,
                       native_size=adapter.native_size, int8_variant=int8_variant,
                       int8_exclusion=("Concat readers, through Cast/Identity" if int8_variant == "concat_aware"
                                       else "none"),
@@ -539,6 +542,13 @@ def run_experiments(adapter, data_dir: str, split_file: str, out_dir: str, datas
                       latency_iters=adapter.latency_iters, latency_warmup=adapter.latency_warmup,
                       tf32="off")
     env.update({k: v for k, v in adapter.describe().items() if not isinstance(v, (dict, list))})
+    from .adapters.base import git_info, sha256_file
+    code = {"get_ptq": git_info(os.path.dirname(os.path.abspath(__file__))),
+            adapter.model: git_info(getattr(adapter, "code_root", None))}
+    for k, g in code.items():
+        if g and g.get("commit"):
+            env[f"git_{k}"] = g["commit"][:12] + ("+dirty" if g.get("dirty") else "")
+    env["split_sha256"] = sha256_file(split_file)
     for mod in ("tensorrt", "modelopt", "onnx"):
         try:
             env[mod] = __import__(mod).__version__
@@ -548,7 +558,7 @@ def run_experiments(adapter, data_dir: str, split_file: str, out_dir: str, datas
     manifest = {"argv": argv or sys.argv, "env": env, "model": adapter.describe(),
                 "configs": {k: list(v) for k, v in configs.items()},
                 "calib_ids": calib_names, "test_ids": test_names, "subset": bool(max_test),
-                "int8_excluded_nodes": excluded}
+                "int8_excluded_nodes": excluded, "code": code, "split_file": os.path.abspath(split_file)}
     with open(os.path.join(out_dir, "run_manifest.json"), "w") as f:
         json.dump(manifest, f, indent=1, default=str)
     md = summary_markdown(summary, env, adapter)
