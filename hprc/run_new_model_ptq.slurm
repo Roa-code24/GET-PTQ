@@ -24,9 +24,10 @@ RESULTS="${RESULTS:-$SCRATCH/new_models/results/$MODEL}"
 export PATH="$ENV_PREFIX/bin:$PATH"
 export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
 cd "$REPO_DIR"
-echo "=== $(hostname) $(git rev-parse --short HEAD) $MODEL $DS calib seed $CSEED"
+source hprc/common.sh
+echo "=== $(hostname) $(code_version) $MODEL $DS calib seed $CSEED"
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
-python -c "import torch, tensorrt, modelopt; print('torch', torch.__version__, '| trt', tensorrt.__version__, '| modelopt', modelopt.__version__)"
+python hprc/versions.py
 
 [[ -f "$CKPT_DIR/done.json" ]] || { echo "training not finished: $CKPT_DIR/done.json missing"; exit 1; }
 DATA="$GET_DIR/Dataset/$DS"
@@ -44,6 +45,7 @@ for VARIANT in none concat_aware; do
   python scripts/run_model.py --model "$MODEL" "${MARGS[@]}" --dataset "$DS" --data_dir "$DATA" \
     --split_file "$SPLIT" --out "$OUT" --work_dir "$WORK" --n_calib 64 --calib_method max \
     --seed "$CSEED" --noise_seed 0 --int8_variant "$VARIANT"
+  python hprc/versions.py --freeze "$OUT/pip_freeze.txt" >/dev/null 2>&1 || true
   python scripts/check_run.py "$OUT" || status=1
   # small training records (selected step, validation Dice) travel with the results
   mkdir -p "$OUT/training"

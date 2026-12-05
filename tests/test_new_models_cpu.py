@@ -373,3 +373,72 @@ def test_sdseg_unet_has_concat_consumers(sds_ckpt, tmp):
     assert "Cast" not in {ops[n] for n in cc}
     assert any("input_blocks.0" in n and ops[n] == "Conv" for n in cc), cc[:5]  # conv_in reads cat(noise, c)
     assert sum(ops[n] == "Conv" and "skip_connection" in n for n in cc) >= 12  # skip-concat 1x1 convs
+
+
+# ----------------------------------------------------------------------------- cluster dry-run fixes
+def test_untie_initializers_removes_shared_constants(tmp):
+    """Identical (e.g. all-zero) weights are merged by the exporter and shared through Identity nodes,
+    which broke the MedSegDiff INT8+FP16 TensorRT build; export_onnx now gives each layer its own copy."""
+    import onnx
+    import onnxruntime as ort
+    from get_ptq.multistage import export_onnx
+
+    class Net(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.a = torch.nn.Conv2d(3, 3, 3, padding=1)
+            self.b = torch.nn.Conv2d(3, 3, 3, padding=1)
+            self.c = torch.nn.Conv2d(3, 3, 3, padding=1)
+            for m in (self.b, self.c):  # zero_module, like MedSegDiff's out_layers
+                torch.nn.init.zeros_(m.weight)
+                torch.nn.init.zeros_(m.bias)
+
+        def forward(self, x):
+            return self.c(self.a(x) + self.b(x)) + self.a(x)
+
+    net = Net().eval()
+    p = export_onnx(net, {"x": (1, 3, 8, 8)}, os.path.join(tmp, "tied.onnx"))
+    g = onnx.load(p).graph
+    inits = {i.name for i in g.initializer}
+    assert not [n for n in g.node if n.op_type == "Identity" and n.input[0] in inits]
+    reads = {}
+    for n in g.node:
+        for i in n.input:
+            reads[i] = reads.get(i, 0) + 1
+    assert all(reads.get(i, 0) <= 1 for i in inits)
+    x = torch.randn(1, 3, 8, 8)
+    out = ort.InferenceSession(p, providers=["CPUExecutionProvider"]).run(None, {"x": x.numpy()})[0]
+    np.testing.assert_allclose(out, net(x).numpy(), rtol=1e-5, atol=1e-6)
+
+
+def test_torch_load_without_pytorch_lightning(tmp, monkeypatch):
+    """The LDM / SD-VAE downloads pickle pytorch-lightning objects; their tensors must load without it."""
+    import importlib
+    from get_ptq.adapters.base import torch_load
+    pkg = os.path.join(tmp, "fake_pl")
+    os.makedirs(os.path.join(pkg, "pytorch_lightning"), exist_ok=True)
+    with open(os.path.join(pkg, "pytorch_lightning", "__init__.py"), "w") as f:
+        f.write("class ModelCheckpoint:\n    pass\nclass AttributeDict(dict):\n    pass\n")
+    sys.path.insert(0, pkg)
+    try:
+        pl = importlib.import_module("pytorch_lightning")
+        ck = {"state_dict": {"w": torch.arange(3.)}, "callbacks": {pl.ModelCheckpoint: {"s": 1}},
+              "obj": pl.ModelCheckpoint(), "hyper_parameters": pl.AttributeDict(lr=1e-4)}
+        path = os.path.join(tmp, "pl.ckpt")
+        torch.save(ck, path)
+    finally:
+        sys.path.remove(pkg)
+        sys.modules.pop("pytorch_lightning", None)
+    with pytest.raises(ModuleNotFoundError):
+        torch.load(path, map_location="cpu", weights_only=False)
+    back = torch_load(path)
+    assert back["state_dict"]["w"].tolist() == [0.0, 1.0, 2.0]
+    assert back["hyper_parameters"]["lr"] == 1e-4
+
+
+def test_check_run_reports_missing_results(tmp):
+    import subprocess
+    d = os.path.join(tmp, "never_written")
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "check_run.py"), d],
+                       capture_output=True, text=True)
+    assert r.returncode == 1 and "no results" in r.stdout and "Traceback" not in r.stderr

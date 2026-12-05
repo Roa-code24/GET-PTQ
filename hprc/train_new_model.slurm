@@ -25,8 +25,10 @@ BATCH="${BATCH:-4}"   # README / paper setting; only lower it (e.g. BATCH=2) if 
 export PATH="$ENV_PREFIX/bin:$PATH"
 export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
 cd "$REPO_DIR"
-echo "=== $(hostname) $(git rev-parse --short HEAD) $MODEL $DS"
+source hprc/common.sh
+echo "=== $(hostname) $(code_version) $MODEL $DS"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
+python hprc/versions.py
 
 DATA="$GET_DIR/Dataset/$DS"
 SPLIT=$(ls "$DATA"/*_train_test_names.pkl | head -1)

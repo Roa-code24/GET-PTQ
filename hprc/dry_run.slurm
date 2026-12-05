@@ -6,13 +6,15 @@
 #SBATCH --gres=gpu:t4:1
 #SBATCH --time=02:00:00
 #SBATCH --output=%x-%j.out
-# ~1 h end-to-end check of BOTH models on the real cluster stack, before the long jobs:
-# 300 training steps on GlaS (with validation + resume path), then ONNX -> ModelOpt -> TensorRT for
-# FP32 / FP16 / INT8 / mixed, both INT8 variants, on 3 test images, then the sanity checks.
-# Everything goes to $SCRATCH/new_models/dryrun (separate from the real runs).
-#   sbatch hprc/dry_run.slurm
-# Expected: "DRY RUN OK". The checks print FAIL for "coverage" (only 3 test images) - that one is expected.
+# ~1 h end-to-end check on the real cluster stack, before the long jobs: 300 training steps on GlaS
+# (with validation + checkpoint selection), then ONNX -> ModelOpt -> TensorRT for FP32 / FP16 / INT8 /
+# mixed, both INT8 variants, on 3 test images, then the sanity checks.
+#   sbatch hprc/dry_run.slurm                  # both models
+#   sbatch hprc/dry_run.slurm sdseg            # one model (sdseg or medsegdiff_v2)
+# Each model starts from a clean $SCRATCH/new_models/dryrun/<model> (nothing cached from earlier tries).
+# Expected last line: "DRY RUN OK". "coverage FAIL" in the checks is expected (only 3 test images).
 set -uo pipefail
+MODELS="${1:-sdseg medsegdiff_v2}"
 ENV_PREFIX="${ENV_PREFIX:-$SCRATCH/conda-envs/get-ptq-colab}"
 REPO_DIR="${REPO_DIR:-$SCRATCH/GET-PTQ-newmodels}"
 GET_DIR="${GET_DIR:-$SCRATCH/GET}"
@@ -22,37 +24,38 @@ DS="${DS:-glas}"
 export PATH="$ENV_PREFIX/bin:$PATH"
 export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
 cd "$REPO_DIR" || exit 1
-echo "=== $(hostname) $(git rev-parse --short HEAD)"
+source hprc/common.sh
+echo "=== $(hostname) code $(code_version) models: $MODELS"
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
-python -c "import torch, tensorrt, modelopt; print('torch', torch.__version__, '| trt', tensorrt.__version__, '| modelopt', modelopt.__version__)"
+python hprc/versions.py
 DATA="$GET_DIR/Dataset/$DS"
 SPLIT=$(ls "$DATA"/*_train_test_names.pkl | head -1)
 SDS="$CODE_DIR/Stable-Diffusion-Seg"
 ok=1
-step () { echo; echo "=== $*"; "$@" || { echo "FAILED: $*"; ok=0; }; }
+step () { echo; echo "=== $*"; "$@" || { echo "FAILED: $*"; ok=0; return 1; }; }
 
-step python scripts/train_sdseg.py --code_root "$SDS" --config "$SDS/configs/SDSeg/kseg-ldm-kl-8.yaml" \
-  --unet_init "$CODE_DIR/weights/lsun_churches256/model.ckpt" --vae_ckpt "$CODE_DIR/weights/kl-f8/model.ckpt" \
-  --data_dir "$DATA" --split_file "$SPLIT" --out "$DRY/ck/sdseg" --max_steps 300 --eval_every 150 --warmup 100 --resume
-step python scripts/train_medsegdiff.py --code_root "$CODE_DIR/MedSegDiff" --data_dir "$DATA" --split_file "$SPLIT" \
-  --work_dir "$DRY/work/msd" --out "$DRY/ck/medsegdiff_v2" --max_steps 300 --save_interval 150 --val_steps 25
-
-for V in none concat_aware; do
-  step python scripts/run_model.py --model sdseg --ckpt "$DRY/ck/sdseg/best.ckpt" --code_root "$SDS" \
-    --config "$SDS/configs/SDSeg/kseg-ldm-kl-8.yaml" --dataset "$DS" --data_dir "$DATA" --split_file "$SPLIT" \
-    --out "$DRY/results/sdseg_$V" --work_dir "$DRY/work/sdseg_ptq" --int8_variant "$V" --max_test 3 --no_figures
-  step python scripts/run_model.py --model medsegdiff_v2 --ckpt "$DRY/ck/medsegdiff_v2/best_ema.pt" \
-    --code_root "$CODE_DIR/MedSegDiff" --steps 25 --dataset "$DS" --data_dir "$DATA" --split_file "$SPLIT" \
-    --out "$DRY/results/medsegdiff_v2_$V" --work_dir "$DRY/work/msd_ptq" --int8_variant "$V" --max_test 3 --no_figures
+for MODEL in $MODELS; do
+  D="$DRY/$MODEL"
+  rm -rf "$D"
+  if [[ "$MODEL" == "sdseg" ]]; then
+    step python scripts/train_sdseg.py --code_root "$SDS" --config "$SDS/configs/SDSeg/kseg-ldm-kl-8.yaml" \
+      --unet_init "$CODE_DIR/weights/lsun_churches256/model.ckpt" --vae_ckpt "$CODE_DIR/weights/kl-f8/model.ckpt" \
+      --data_dir "$DATA" --split_file "$SPLIT" --out "$D/ck" --max_steps 300 --eval_every 150 --warmup 100 --resume \
+      || continue
+    CK="$D/ck/best.ckpt"; EXTRA=(--config "$SDS/configs/SDSeg/kseg-ldm-kl-8.yaml"); ROOT="$SDS"
+  elif [[ "$MODEL" == "medsegdiff_v2" ]]; then
+    step python scripts/train_medsegdiff.py --code_root "$CODE_DIR/MedSegDiff" --data_dir "$DATA" --split_file "$SPLIT" \
+      --work_dir "$D/train_work" --out "$D/ck" --max_steps 300 --save_interval 150 --val_steps 25 || continue
+    CK="$D/ck/best_ema.pt"; EXTRA=(--steps 25); ROOT="$CODE_DIR/MedSegDiff"
+  else
+    echo "unknown model $MODEL (use sdseg or medsegdiff_v2)"; ok=0; continue
+  fi
+  for V in none concat_aware; do
+    step python scripts/run_model.py --model "$MODEL" --ckpt "$CK" --code_root "$ROOT" "${EXTRA[@]}" \
+      --dataset "$DS" --data_dir "$DATA" --split_file "$SPLIT" --out "$D/results/$V" --work_dir "$D/work" \
+      --int8_variant "$V" --max_test 3 --no_figures
+  done
+  python scripts/check_run.py --allow coverage "$D"/results/none "$D"/results/concat_aware || ok=0
 done
-for d in "$DRY"/results/*; do python scripts/check_run.py "$d"; done   # coverage FAIL expected (3 images)
-python - "$DRY/results" <<'PY'
-import glob, json, os, sys
-for d in sorted(glob.glob(os.path.join(sys.argv[1], "*"))):
-    st = {c["check"]: c["status"] for c in json.load(open(os.path.join(d, "checks.json")))}
-    bad = [k for k, v in st.items() if v == "FAIL" and k != "coverage"]
-    print(f"{os.path.basename(d):28s} {'problems: ' + ', '.join(bad) if bad else 'ok'}")
-    if bad:
-        sys.exit(1)
-PY
-[[ $? -eq 0 && $ok -eq 1 ]] && echo "DRY RUN OK" || { echo "DRY RUN FAILED - send this log to Roa"; exit 1; }
+echo
+if [[ $ok -eq 1 ]]; then echo "DRY RUN OK"; else echo "DRY RUN FAILED - send this log to Roa"; exit 1; fi

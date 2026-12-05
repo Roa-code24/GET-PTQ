@@ -141,6 +141,8 @@ class Selector:
         f = files_for(self.a.out, step)
         if f["ema"] is None or any(h["step"] == step for h in self.state["history"]):
             return
+        if step == 0:  # upstream also saves right after the first update; not a trained model
+            return
         d = self.score(f["ema"])
         improved = d > self.state["best_val_dice"]
         self.state["history"].append({"step": step, "val_dice": d})

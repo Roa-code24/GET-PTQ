@@ -106,17 +106,29 @@ def check(folder):
     return env, res
 
 
+NEEDED = ("environment.csv", "summary.csv", "engines.csv", "run_manifest.json")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("folders", nargs="+")
+    ap.add_argument("--allow", action="append", default=[], metavar="CHECK",
+                    help="checks whose FAIL is expected (the dry run uses --allow coverage)")
     a = ap.parse_args()
     failed = False
     for d in a.folders:
+        missing = [f for f in NEEDED if not os.path.isfile(os.path.join(d, f))]
+        if missing:  # the run stopped before writing its results; its own log has the real error
+            print(f"\n{d}\n  FAIL  results      no results ({', '.join(missing)} missing): the run "
+                  "failed earlier, see the error above in this log")
+            failed = True
+            continue
         env, res = check(d)
         print(f"\n{env.get('model')} / {env.get('dataset')} / int8_variant={env.get('int8_variant')}  ({d})")
         for r in res:
-            print(f"  {r['status']:4s}  {r['check']:13s} {r['detail']}")
-        failed |= any(r["status"] == "FAIL" for r in res)
+            note = "  (expected here)" if r["status"] == "FAIL" and r["check"] in a.allow else ""
+            print(f"  {r['status']:4s}  {r['check']:13s} {r['detail']}{note}")
+        failed |= any(r["status"] == "FAIL" and r["check"] not in a.allow for r in res)
         with open(os.path.join(d, "checks.json"), "w") as fh:
             json.dump(res, fh, indent=1)
     sys.exit(1 if failed else 0)

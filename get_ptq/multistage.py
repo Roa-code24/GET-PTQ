@@ -130,7 +130,59 @@ def export_onnx(module: torch.nn.Module, spec: "OrderedDict", path: str, opset: 
             torch.onnx.export(module.cpu(), dummies, path, dynamo=False, **kw)
         except TypeError:  # older torch has no dynamo argument
             torch.onnx.export(module.cpu(), dummies, path, **kw)
+    untie_initializers(path)
     return path
+
+
+def untie_initializers(path: str) -> int:
+    """Give every node its own copy of each constant it reads; returns how many copies were made.
+
+    The ONNX exporter merges parameters with identical values into one initializer and feeds the
+    other users through Identity nodes. In MedSegDiff-V2 this happens to every zero-initialised
+    output convolution of an early checkpoint (all-zero weights are identical). ModelOpt then puts
+    a QuantizeLinear behind such an Identity, and strongly typed TensorRT finds no INT8 + FP16
+    kernel for 'weight -> Identity -> QuantizeLinear -> Conv' (Error Code 2, "No supported
+    formats"). Copying the constant instead computes exactly the same graph.
+    """
+    import onnx
+    from onnx import numpy_helper
+    m = onnx.load(path)
+    g = m.graph
+    inits = {i.name: i for i in g.initializer}
+    graph_outputs = {o.name for o in g.output}
+    n_new = 0
+
+    def add_copy(src: str, name: str):
+        t = numpy_helper.from_array(numpy_helper.to_array(inits[src]), name)
+        g.initializer.append(t)
+        inits[name] = t
+
+    keep, used = [], set()
+    for n in g.node:  # Identity(constant) -> a constant of its own under the Identity's output name
+        if n.op_type == "Identity" and n.input[0] in inits and n.output[0] not in graph_outputs:
+            add_copy(n.input[0], n.output[0])
+            n_new += 1
+        else:
+            keep.append(n)
+    for n in keep:  # a constant read by several nodes -> one copy per extra reader
+        for k, name in enumerate(n.input):
+            if name not in inits:
+                continue
+            if name in used:
+                new = f"{name}__copy{n_new}"
+                add_copy(name, new)
+                n.input[k] = new
+                n_new += 1
+            used.add(name)
+    if n_new:
+        del g.node[:]
+        g.node.extend(keep)
+        read = {i for n in g.node for i in n.input} | graph_outputs
+        for t in [t for t in g.initializer if t.name not in read]:
+            g.initializer.remove(t)
+        onnx.checker.check_model(m)
+        onnx.save(m, path)
+    return n_new
 
 
 INT8_VARIANTS = ("none", "concat_aware")

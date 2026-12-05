@@ -102,7 +102,16 @@ def git_info(path: str | None) -> dict | None:
     run = lambda *a: subprocess.run(["git", "-C", d, *a], capture_output=True, text=True)  # noqa: E731
     head = run("rev-parse", "HEAD")
     if head.returncode != 0:
-        return {"path": os.path.abspath(d), "commit": None}
+        # an unpacked release tarball (no .git): its GIT_COMMIT file names the commit it was made from
+        p = os.path.abspath(d)
+        while True:
+            f = os.path.join(p, "GIT_COMMIT")
+            if os.path.isfile(f):
+                return {"path": os.path.abspath(d), "commit": open(f).read().strip(), "dirty": False,
+                        "source": "tarball"}
+            if os.path.dirname(p) == p:
+                return {"path": os.path.abspath(d), "commit": None}
+            p = os.path.dirname(p)
     dirty = run("status", "--porcelain", "--untracked-files=no").stdout.strip()
     return {"path": os.path.abspath(d), "commit": head.stdout.strip(), "dirty": bool(dirty)}
 
@@ -112,3 +121,39 @@ def torch_load(path: str):
         return torch.load(path, map_location="cpu", weights_only=False)
     except TypeError:  # older torch
         return torch.load(path, map_location="cpu")
+    except ModuleNotFoundError as e:
+        # The downloaded LDM / SD-VAE checkpoints were saved by pytorch-lightning 1.x and also pickle
+        # its callback and hyper-parameter objects. Only the tensors are used here, so unpickle
+        # without that library (whose 1.x line doesn't install with current torch / Python).
+        print(f"   {os.path.basename(path)}: '{e.name}' not installed; loading the tensors without it")
+        return torch.load(path, map_location="cpu", weights_only=False, pickle_module=_StubPickle)
+
+
+class _Missing(dict):
+    """Stands in for any class whose module isn't installed (unpickles as an empty holder)."""
+
+    def __init__(self, *a, **k):
+        pass
+
+    def __setstate__(self, state):
+        if isinstance(state, dict):
+            self.__dict__.update(state)
+
+    def __hash__(self):
+        return id(self)
+
+
+class _StubUnpickler(__import__("pickle").Unpickler):
+    def find_class(self, module, name):
+        try:
+            return super().find_class(module, name)
+        except (ModuleNotFoundError, AttributeError):
+            return type(name, (_Missing,), {"__module__": "missing." + module})
+
+
+class _StubPickle:
+    """pickle_module for torch.load: the stdlib pickle, but missing classes become _Missing."""
+    import pickle as _p
+    Unpickler = _StubUnpickler
+    load = staticmethod(lambda f, **k: _StubUnpickler(f, **k).load())
+    __name__ = "pickle"

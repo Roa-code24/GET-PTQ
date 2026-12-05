@@ -22,7 +22,7 @@ mkdir -p "$SCRATCH/new_models/logs"
 LOG="--output=$SCRATCH/new_models/logs/%x-%j.out"
 GATE=""
 if [[ "${NO_DRYRUN:-0}" != "1" ]]; then
-  GATE=$(sbatch --parsable $LOG --export=ALL hprc/dry_run.slurm)
+  GATE=$(sbatch --parsable $LOG --export=ALL hprc/dry_run.slurm "$MODELS")   # dry-runs only these models
   echo "dry run: job $GATE (everything below starts only if it ends with DRY RUN OK)"
 fi
 # Every job waits for the dry run to SUCCEED (afterok) and, if chained, for the previous job to END
