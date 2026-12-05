@@ -139,6 +139,17 @@ INT8_VARIANTS = ("none", "concat_aware")
 PASS_THROUGH = ("Cast", "Identity")
 
 
+QUANTIZABLE = ("Conv", "ConvTranspose", "Gemm", "MatMul")
+
+
+def quantizable_count(onnx_path: str, names: list[str]) -> int:
+    """How many of `names` are layers INT8 would otherwise quantize (Conv / Gemm / MatMul);
+    the rest are shape bookkeeping (Shape, Reshape) that is never quantized anyway."""
+    import onnx
+    ops = {n.name: n.op_type for n in onnx.load(onnx_path, load_external_data=False).graph.node}
+    return sum(ops.get(n) in QUANTIZABLE for n in names)
+
+
 def concat_consumer_nodes(onnx_path: str, through: tuple = PASS_THROUGH) -> list[str]:
     """Names of the nodes that read an output of a Concat node (the team's concat_aware rule).
 
@@ -327,8 +338,10 @@ def prepare_engines(adapter, modules, configs, work_dir, calib_images, calib_ext
                 for s in adapter.stages}
     if int8_variant == "concat_aware":
         for s in adapter.stages:
-            log(f"   {s}: {len(concat_consumer_nodes(onnx_fp32[s], through=()))} direct Concat readers, "
-                f"{len(excluded[s])} after following Cast/Identity (excluded from INT8)")
+            lit = concat_consumer_nodes(onnx_fp32[s], through=())
+            log(f"   {s}: Concat readers excluded from INT8: {quantizable_count(onnx_fp32[s], excluded[s])} "
+                f"Conv/Gemm/MatMul layers ({len(excluded[s])} nodes); the literal rule would exclude "
+                f"{quantizable_count(onnx_fp32[s], lit)} layers")
 
     calib = None
     if any(p.startswith("int8") for _, p in needed):
@@ -363,6 +376,7 @@ def prepare_engines(adapter, modules, configs, work_dir, calib_images, calib_ext
             log(f"   done in {time.time() - t0:.0f} s, {mb(eng):.1f} MB")
         engines[(s, prec)] = eng
         info.append({"part": s, "precision": prec, "engine_mb": mb(eng),
+                     "n_excluded_layers": quantizable_count(onnx_fp32[s], excluded[s]) if prec.startswith("int8") else 0,
                      "int8_variant": int8_variant if prec.startswith("int8") else "",
                      "n_excluded_nodes": len(excluded[s]) if prec.startswith("int8") else 0,
                      **layer_precision_counts(eng)})
@@ -538,6 +552,8 @@ def run_experiments(adapter, data_dir: str, split_file: str, out_dir: str, datas
                       int8_exclusion=("Concat readers, through Cast/Identity" if int8_variant == "concat_aware"
                                       else "none"),
                       n_int8_excluded=sum(len(v) for v in excluded.values()),
+                      n_int8_excluded_layers=int(engine_info.groupby("part")["n_excluded_layers"].max().sum())
+                      if "n_excluded_layers" in engine_info else 0,
                       eval_policy="v1", timing_protocol="v1", stream="default",
                       latency_iters=adapter.latency_iters, latency_warmup=adapter.latency_warmup,
                       tf32="off")

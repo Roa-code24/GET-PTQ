@@ -77,8 +77,8 @@ def check(folder):
 
     # concat_aware
     if env.get("int8_variant") == "concat_aware":
-        k = int(env.get("n_int8_excluded", 0))
-        add("concat_aware", "PASS" if k > 0 else "FAIL", f"{k} layers excluded from INT8")
+        k = int(float(env.get("n_int8_excluded_layers", env.get("n_int8_excluded", 0))))
+        add("concat_aware", "PASS" if k > 0 else "FAIL", f"{k} Conv/Gemm/MatMul layers excluded from INT8")
 
     # code
     code = man.get("code") or {}

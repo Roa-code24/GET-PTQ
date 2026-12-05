@@ -16,7 +16,7 @@ set -euo pipefail
 : "${2:?dataset}"
 MODEL="$1"; DS="$2"; CSEED="${3:-0}"
 ENV_PREFIX="${ENV_PREFIX:-$SCRATCH/conda-envs/get-ptq-colab}"
-REPO_DIR="${REPO_DIR:-$SCRATCH/GET-PTQ}"
+REPO_DIR="${REPO_DIR:-$SCRATCH/GET-PTQ-newmodels}"
 GET_DIR="${GET_DIR:-$SCRATCH/GET}"
 CODE_DIR="${CODE_DIR:-$SCRATCH/new_models}"
 CKPT_DIR="${CKPT_DIR:-$SCRATCH/new_models/checkpoints/$MODEL/$DS}"

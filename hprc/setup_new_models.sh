@@ -40,9 +40,32 @@ for mod, pkg in need.items():
 print(" ".join(miss))
 PY
 )
-if [[ -n "$MISSING" ]]; then
-  echo "Missing in $ENV_PREFIX: $MISSING"
-  echo "Install them (they don't change torch / TensorRT / ModelOpt):  $ENV_PREFIX/bin/pip install $MISSING"
-else
+if [[ -z "$MISSING" ]]; then
   echo "All extra packages present in $ENV_PREFIX"
+  exit 0
+fi
+echo "Missing in $ENV_PREFIX: $MISSING"
+# Never let these installs change the validated stack: dry-run first and refuse if pip would
+# install, upgrade or downgrade any core package.
+PROTECTED='^(torch|torchvision|tensorrt.*|nvidia-modelopt.*|onnx|onnxruntime.*|numpy|scipy|pandas|opencv.*|pillow|nvidia-.*)$'
+REPORT=$(mktemp)
+if ! python -m pip install --dry-run --quiet --report "$REPORT" $MISSING; then
+  echo "REFUSING: pip could not resolve '$MISSING' for this env (see the error above); nothing was installed."
+  exit 1
+fi
+PLAN=$(python -c "import json,sys; r=json.load(open(sys.argv[1])); print('\n'.join(i['metadata']['name'].lower() for i in r.get('install', [])))" "$REPORT")
+rm -f "$REPORT"
+echo "pip would install: $(echo $PLAN | tr '\n' ' ')"
+if echo "$PLAN" | grep -Eq "$PROTECTED"; then
+  echo "REFUSING: that would change a core package of $ENV_PREFIX:"
+  echo "$PLAN" | grep -E "$PROTECTED"
+  echo "Make a separate env instead, e.g.  conda create -p \$SCRATCH/conda-envs/get-ptq-newmodels --clone $ENV_PREFIX"
+  echo "then run everything with  ENV_PREFIX=\$SCRATCH/conda-envs/get-ptq-newmodels"
+  exit 1
+fi
+if [[ "${INSTALL:-0}" == "1" ]]; then
+  python -m pip install --quiet $MISSING && echo "installed: $MISSING (core packages unchanged)"
+else
+  echo "Safe to install (no core package changes). Re-run with INSTALL=1 to install them:"
+  echo "  INSTALL=1 bash hprc/setup_new_models.sh"
 fi
